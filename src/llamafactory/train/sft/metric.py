@@ -16,6 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -132,3 +133,174 @@ class ComputeSimilarity:
 
         if compute_result:
             return self._dump()
+
+
+@dataclass
+class RiskyClassStats:
+    r"""Simple confusion-matrix counters for a single risky level label.
+
+    Example:
+        >>> stats = RiskyClassStats(label="SAFE")
+        >>> stats.true_positive = 4
+        >>> stats.false_positive = 1
+        >>> round(stats.precision(), 2)
+        0.8
+    """
+
+    label: str
+    true_positive: int = 0
+    false_positive: int = 0
+    false_negative: int = 0
+
+    def precision(self) -> float:
+        """Return precision for the class, guarding against zero division."""
+
+        denom = self.true_positive + self.false_positive
+        return self.true_positive / denom if denom else 0.0
+
+    def recall(self) -> float:
+        """Return recall for the class, guarding against zero division."""
+
+        denom = self.true_positive + self.false_negative
+        return self.true_positive / denom if denom else 0.0
+
+
+@dataclass
+class ComputeRiskyLevelMetrics:
+    r"""Parse JSON generations and report accuracy/precision/recall by class.
+
+    The metric expects generations that end with a JSON object containing a
+    ``risky_level`` field (matching the dataset schema). It decodes predictions
+    and labels with the tokenizer, extracts the label for each sample, and
+    updates per-class confusion-matrix counters. The returned metrics include:
+
+    - ``risky_accuracy``: overall accuracy for the split
+    - ``risky_precision_<class>`` and ``risky_recall_<class>`` per label
+    - ``risky_parse_rate``: share of samples where a prediction JSON is parsed
+
+    Example:
+        >>> metric = ComputeRiskyLevelMetrics(tokenizer=fake_tokenizer)
+        >>> scores = metric(eval_preds=fake_eval_prediction)
+        >>> scores["risky_accuracy"]
+        0.92
+    """
+
+    tokenizer: "PreTrainedTokenizer"
+    label_field: str = "risky_level"
+    levels: tuple[str, ...] = ("SAFE", "LOW", "HIGH")
+
+    def __post_init__(self) -> None:
+        self._reset_state()
+
+    def __call__(self, eval_preds: "EvalPrediction", compute_result: bool = True) -> Optional[dict[str, float]]:
+        """Update metrics from a batch of predictions and optionally return them."""
+
+        preds = numpify(eval_preds.predictions)
+        labels = numpify(eval_preds.label_ids)
+        pred_texts = self._decode(preds)
+        label_texts = self._decode(labels)
+        for pred_text, label_text in zip(pred_texts, label_texts):
+            truth = self._parse_label(label_text)
+            if truth is None:
+                continue
+            self.total += 1
+            guess = self._parse_label(pred_text)
+            if guess is not None:
+                self.parsed += 1
+            self._update_counters(truth=truth, guess=guess)
+
+        if compute_result:
+            return self._finalize()
+
+    def _decode(self, tokens: np.ndarray) -> list[str]:
+        """Convert token ids to strings, masking ignored positions."""
+
+        padded = np.where(tokens != IGNORE_INDEX, tokens, self.tokenizer.pad_token_id)
+        return self.tokenizer.batch_decode(padded, skip_special_tokens=True)
+
+    def _update_counters(self, truth: str, guess: Optional[str]) -> None:
+        """Accumulate true/false positives based on a single comparison."""
+
+        truth_stats = self._ensure_class_stats(truth)
+        if guess is None:
+            truth_stats.false_negative += 1
+            return
+
+        guess_stats = self._ensure_class_stats(guess)
+        if guess == truth:
+            truth_stats.true_positive += 1
+            self.correct += 1
+        else:
+            truth_stats.false_negative += 1
+            guess_stats.false_positive += 1
+
+    def _finalize(self) -> dict[str, float]:
+        """Return metric dict and reset internal counters."""
+
+        metrics: dict[str, float] = {}
+        denom = self.total if self.total else 1
+        metrics["risky_accuracy"] = self.correct / denom
+        metrics["risky_parse_rate"] = self.parsed / denom
+        for label, stats in self.class_stats.items():
+            suffix = label.lower()
+            metrics[f"risky_precision_{suffix}"] = stats.precision()
+            metrics[f"risky_recall_{suffix}"] = stats.recall()
+
+        self._reset_state()
+        return metrics
+
+    def _reset_state(self) -> None:
+        """Reset bookkeeping for the next evaluation loop."""
+
+        self.class_stats = {label: RiskyClassStats(label=label) for label in self.levels}
+        self.correct = 0
+        self.total = 0
+        self.parsed = 0
+
+    def _ensure_class_stats(self, label: str) -> RiskyClassStats:
+        """Return (and lazily create) stats for a label."""
+
+        normalized = label.strip().upper()
+        if normalized not in self.class_stats:
+            self.class_stats[normalized] = RiskyClassStats(label=normalized)
+        return self.class_stats[normalized]
+
+    def _parse_label(self, payload: str) -> Optional[str]:
+        """Extract the target label from a JSON snippet inside ``payload``."""
+
+        snippet = self._extract_json_candidate(payload)
+        if snippet is None:
+            return None
+        try:
+            data = json.loads(snippet)
+        except json.JSONDecodeError:
+            return None
+        label = data.get(self.label_field)
+        if isinstance(label, str):
+            return label.strip().upper()
+        return None
+
+    def _extract_json_candidate(self, text: str) -> Optional[str]:
+        """Return the last JSON object that mentions ``label_field``."""
+
+        cleaned = text.strip()
+        if not cleaned:
+            return None
+        candidate = None
+        depth = 0
+        start = None
+        for idx, char in enumerate(cleaned):
+            if char == "{":
+                if depth == 0:
+                    start = idx
+                depth += 1
+            elif char == "}":
+                if depth:
+                    depth -= 1
+                    if depth == 0 and start is not None:
+                        snippet = cleaned[start : idx + 1]
+                        if self.label_field in snippet:
+                            candidate = snippet
+        if candidate is not None:
+            return candidate
+        return cleaned if cleaned.startswith("{") and cleaned.endswith("}") else None

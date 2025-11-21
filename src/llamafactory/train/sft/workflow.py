@@ -24,7 +24,7 @@ from ...extras.misc import calculate_tps
 from ...extras.ploting import plot_loss
 from ...model import load_model, load_tokenizer
 from ..trainer_utils import create_modelcard_and_push
-from .metric import ComputeAccuracy, ComputeSimilarity, eval_logit_processor
+from .metric import ComputeAccuracy, ComputeRiskyLevelMetrics, ComputeSimilarity, eval_logit_processor
 from .trainer import CustomSeq2SeqTrainer
 
 
@@ -67,11 +67,16 @@ def run_sft(
 
     # Metric utils
     metric_module = {}
-    if training_args.predict_with_generate:
+    if finetuning_args.compute_risky_metrics:
+        metric_module["compute_metrics"] = ComputeRiskyLevelMetrics(tokenizer=tokenizer)
+    elif training_args.predict_with_generate:
         metric_module["compute_metrics"] = ComputeSimilarity(tokenizer=tokenizer)
     elif finetuning_args.compute_accuracy:
         metric_module["compute_metrics"] = ComputeAccuracy()
         metric_module["preprocess_logits_for_metrics"] = eval_logit_processor
+
+    if training_args.predict_with_generate:
+        tokenizer.padding_side = "left"  # ensure decoder-only generation works in eval/predict
 
     # Keyword arguments for `model.generate`
     gen_kwargs = generating_args.to_dict(obey_generation_config=True)
@@ -105,17 +110,19 @@ def run_sft(
         trainer.save_state()
         if trainer.is_world_process_zero() and finetuning_args.plot_loss:
             keys = ["loss"]
+            accuracy_suffix = "risky_accuracy" if finetuning_args.compute_risky_metrics else "accuracy"
             if isinstance(dataset_module.get("eval_dataset"), dict):
                 keys += sum(
-                    [[f"eval_{key}_loss", f"eval_{key}_accuracy"] for key in dataset_module["eval_dataset"].keys()], []
+                    [
+                        [f"eval_{key}_loss", f"eval_{key}_{accuracy_suffix}"]
+                        for key in dataset_module["eval_dataset"].keys()
+                    ],
+                    [],
                 )
             else:
-                keys += ["eval_loss", "eval_accuracy"]
+                keys += ["eval_loss", f"eval_{accuracy_suffix}"]
 
             plot_loss(training_args.output_dir, keys=keys)
-
-    if training_args.predict_with_generate:
-        tokenizer.padding_side = "left"  # use left-padding in generation
 
     # Evaluation
     if training_args.do_eval:
@@ -124,12 +131,20 @@ def run_sft(
         trainer.save_metrics("eval", metrics)
 
     # Predict
-    if training_args.do_predict:
+    if training_args.do_predict and dataset_module.get("eval_dataset") is not None:
         logger.warning_rank0_once("Batch generation can be very slow. Consider using `scripts/vllm_infer.py` instead.")
-        predict_results = trainer.predict(dataset_module["eval_dataset"], metric_key_prefix="predict", **gen_kwargs)
-        trainer.log_metrics("predict", predict_results.metrics)
-        trainer.save_metrics("predict", predict_results.metrics)
-        trainer.save_predictions(dataset_module["eval_dataset"], predict_results, generating_args.skip_special_tokens)
+        eval_target = dataset_module["eval_dataset"]
+        if isinstance(eval_target, dict):
+            for split, split_dataset in eval_target.items():
+                split_prefix = f"predict_{split}"
+                split_results = trainer.predict(split_dataset, metric_key_prefix=split_prefix, **gen_kwargs)
+                trainer.log_metrics("predict", split_results.metrics)
+                trainer.save_metrics("predict", split_results.metrics)
+        else:
+            predict_results = trainer.predict(eval_target, metric_key_prefix="predict", **gen_kwargs)
+            trainer.log_metrics("predict", predict_results.metrics)
+            trainer.save_metrics("predict", predict_results.metrics)
+            trainer.save_predictions(eval_target, predict_results, generating_args.skip_special_tokens)
 
     # Create model card
     create_modelcard_and_push(trainer, model_args, data_args, training_args, finetuning_args)

@@ -311,6 +311,12 @@ def get_train_args(args: Optional[Union[dict[str, Any], list[str]]] = None) -> _
         if finetuning_args.compute_accuracy:
             raise ValueError("Cannot use `predict_with_generate` and `compute_accuracy` together.")
 
+    if finetuning_args.compute_risky_metrics:
+        if not training_args.predict_with_generate:
+            raise ValueError("`compute_risky_metrics` requires `predict_with_generate=True`.")
+        if finetuning_args.compute_accuracy:
+            raise ValueError("Token-level accuracy and risky metrics cannot be enabled together.")
+
     if training_args.do_train and model_args.quantization_device_map == "auto":
         raise ValueError("Cannot use device map for quantized models in training.")
 

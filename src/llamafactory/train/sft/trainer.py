@@ -17,6 +17,7 @@
 
 import json
 import os
+from statistics import fmean
 from types import MethodType
 from typing import TYPE_CHECKING, Any, Optional, Union
 
@@ -143,6 +144,24 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
 
         return loss, generated_tokens, labels
 
+    @override
+    def evaluate(
+        self,
+        eval_dataset: Optional[Union["Dataset", dict[str, "Dataset"]]] = None,
+        ignore_keys: Optional[list[str]] = None,
+        metric_key_prefix: str = "eval",
+    ) -> dict[str, float]:
+        """Run evaluation and append avg risky accuracy when using multiple splits."""
+
+        dataset_ref = eval_dataset if eval_dataset is not None else self.eval_dataset
+        metrics = super().evaluate(eval_dataset=eval_dataset, ignore_keys=ignore_keys, metric_key_prefix=metric_key_prefix)
+        if isinstance(dataset_ref, dict):
+            extra = self._summarize_risky_metrics(metrics, metric_key_prefix)
+            if extra:
+                metrics.update(extra)
+                self.log(extra)
+        return metrics
+
     def save_predictions(
         self, dataset: "Dataset", predict_results: "PredictionOutput", skip_special_tokens: bool = True
     ) -> None:
@@ -177,3 +196,17 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
         with open(output_prediction_file, "w", encoding="utf-8") as f:
             for text, pred, label in zip(decoded_inputs, decoded_preds, decoded_labels):
                 f.write(json.dumps({"prompt": text, "predict": pred, "label": label}, ensure_ascii=False) + "\n")
+
+    def _summarize_risky_metrics(self, metrics: dict[str, float], metric_key_prefix: str) -> dict[str, float]:
+        """Compute the mean risky accuracy over all evaluation splits."""
+
+        risky_scores = [
+            value
+            for key, value in metrics.items()
+            if key.startswith(f"{metric_key_prefix}_")
+            and key.endswith("_risky_accuracy")
+            and "_avg_" not in key
+        ]
+        if not risky_scores:
+            return {}
+        return {f"{metric_key_prefix}_avg_risky_accuracy": float(fmean(risky_scores))}
